@@ -26,10 +26,10 @@
 //!
 //! # Portability
 //!
-//! This crate is intended to be used on Linux, where command line arguments
-//! naturally live for the duration of the program. This crate implements the
-//! same API on other platforms as well, such as Windows, but leaks memory on
-//! platforms other than Linux.
+//! This crate is intended to be used on Linux and macOS, where command line
+//! arguments naturally live for the duration of the program. This crate
+//! implements the same API on other platforms as well, such as Windows, but
+//! leaks memory on platforms other than Linux and macOS.
 
 #![doc(html_root_url = "https://docs.rs/argv/0.1.14")]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -74,35 +74,65 @@ impl ExactSizeIterator for Iter {
     }
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+#[cfg(all(
+    any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"),
+    not(miri)
+))]
 mod r#impl {
     use std::ffi::{CStr, OsStr};
     use std::mem;
-    use std::os::raw::{c_char, c_int};
+    use std::os::raw::c_char;
     use std::os::unix::ffi::OsStrExt;
     use std::ptr;
 
-    static mut ARGC: c_int = 0;
-    static mut ARGV: *const *const c_char = ptr::null();
-
     #[cfg(target_os = "linux")]
-    #[link_section = ".init_array"]
-    #[used]
-    static CAPTURE: unsafe extern "C" fn(c_int, *const *const c_char) = capture;
+    mod platform {
+        use std::os::raw::{c_char, c_int};
+        use std::ptr;
 
-    #[allow(dead_code)]
-    unsafe extern "C" fn capture(argc: c_int, argv: *const *const c_char) {
-        unsafe {
-            ARGC = argc;
-            ARGV = argv;
+        static mut ARGC: c_int = 0;
+        static mut ARGV: *const *const c_char = ptr::null();
+
+        #[link_section = ".init_array"]
+        #[used]
+        static CAPTURE: unsafe extern "C" fn(c_int, *const *const c_char) = capture;
+
+        #[allow(dead_code)]
+        unsafe extern "C" fn capture(argc: c_int, argv: *const *const c_char) {
+            unsafe {
+                ARGC = argc;
+                ARGV = argv;
+            }
+        }
+
+        pub(super) fn argc_argv() -> (c_int, *const *const c_char) {
+            // These are only mutated before main so they are safe to read once
+            // main has begun.
+            unsafe { (ARGC, ARGV) }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod platform {
+        use std::os::raw::{c_char, c_int};
+
+        extern "C" {
+            fn _NSGetArgc() -> *mut c_int;
+            fn _NSGetArgv() -> *mut *mut *mut c_char;
+        }
+
+        pub(super) fn argc_argv() -> (c_int, *const *const c_char) {
+            // The pointers returned by these functions are initialized early in
+            // the program lifetime by libSystem and remain valid for the
+            // lifetime of the process.
+            let argc = unsafe { *_NSGetArgc() };
+            let argv = unsafe { *_NSGetArgv() as *const *const c_char };
+            (argc, argv)
         }
     }
 
     pub(crate) fn iter() -> Iter {
-        // These are only mutated before main so they are safe to read once main
-        // has begun.
-        let argc = unsafe { ARGC };
-        let argv = unsafe { ARGV };
+        let (argc, argv) = platform::argc_argv();
 
         // We count on the OS to provide argv for which argv + argc does not
         // overflow.
@@ -155,7 +185,10 @@ mod r#impl {
     unsafe impl Sync for Iter {}
 }
 
-#[cfg(any(not(target_os = "linux"), not(target_env = "gnu"), miri))]
+#[cfg(any(
+    miri,
+    not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))
+))]
 mod r#impl {
     use std::ffi::OsStr;
     use std::sync::Once;
